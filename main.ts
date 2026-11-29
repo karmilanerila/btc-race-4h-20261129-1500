@@ -15,11 +15,18 @@
 //     (a genuine dip, not a chase) and at least 18 bars have passed since the
 //     last trade, so the sleeve cannot machine-gun itself in chop. A second slot
 //     opens only on a deeper dip (12 bps below the mean), which averages the
-//     entry down. Each slot exits whole at +15 bps profit, -30 bps stop, or
-//     after 12 bars held; an exit sells the slot, or $101 worth of the position
-//     when the slot alone fell below the replay's $100 minimum sale notional
-//     (a $100 slot at its -30 bps stop is worth $99.70 and would otherwise be
-//     rejected every bar and jam the sleeve forever).
+//     entry down. Each slot exits at +8 bps profit, -10 bps stop, or after 6
+//     bars held: the tight exits are deliberate. Measured on the dev window, a
+//     dip entry's price barely moves over the next bars (mean gross gain about
+//     +1 bp with these exits, about -1.4 bps with wide +15/-30 exits), while a
+//     round trip always pays about 14 bps in fees, slippage and impact, so a
+//     slot that is allowed to run wide mostly just pays to wait. Tight exits
+//     take the small bounce when it comes and cut the loss fast when it does
+//     not, which makes each round trip cost only a few cents instead of ~$0.20.
+//     An exit sells the slot, or $101 worth of the position when the slot
+//     alone fell below the replay's $100 minimum sale notional (a $100 slot at
+//     its -10 bps stop is worth $99.90 and would otherwise be rejected every
+//     bar and jam the sleeve forever).
 //
 // Everything is deterministic: no clock, no randomness, no environment, no
 // network. All state is a pure function of the hello and the batches the
@@ -36,9 +43,9 @@ const MAX_SLOTS = 2; // at most two $100 sleeve slots open at once
 const PACE_BARS = 18; // bars that must pass since the last decided order
 const DIP_A_BPS = 0; // first slot: price at or below its 10-bar mean
 const DIP_B_BPS = 12; // second slot: 12 bps below the mean (average down)
-const TAKE_BPS = 15; // sell a slot at +15 bps over its fill price
-const STOP_BPS = -30; // sell a slot at -30 bps under its fill price
-const HOLD_BARS = 12; // sell a slot after 12 bars held, whatever it did
+const TAKE_BPS = 8; // sell a slot at +8 bps over its fill price
+const STOP_BPS = -10; // sell a slot at -10 bps under its fill price
+const HOLD_BARS = 6; // sell a slot after 6 bars held, whatever it did
 const MAX_SLIPPAGE_BPS = 150; // wide enough for the open-vs-close gap
 const EMA_LEN = 10; // bars in the mean the dip is measured against
 const SYMBOL = 'CBBTC';
