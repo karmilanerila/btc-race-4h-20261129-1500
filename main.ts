@@ -15,9 +15,11 @@
 //     (a genuine dip, not a chase) and at least 18 bars have passed since the
 //     last trade, so the sleeve cannot machine-gun itself in chop. A second slot
 //     opens only on a deeper dip (12 bps below the mean), which averages the
-//     entry down. Each slot exits whole on one of three rules: +15 bps profit,
-//     -30 bps stop, or 12 bars held. Exits are always whole slots, because a
-//     partial sell below $100 notional would be rejected by the replay.
+//     entry down. Each slot exits whole at +15 bps profit, -30 bps stop, or
+//     after 12 bars held; an exit sells the slot, or $101 worth of the position
+//     when the slot alone fell below the replay's $100 minimum sale notional
+//     (a $100 slot at its -30 bps stop is worth $99.70 and would otherwise be
+//     rejected every bar and jam the sleeve forever).
 //
 // Everything is deterministic: no clock, no randomness, no environment, no
 // network. All state is a pure function of the hello and the batches the
@@ -49,6 +51,7 @@ interface Slot {
 
 interface Pending {
   kind: 'dca' | 'sleeve';
+  slot?: Slot; // the slot a sell order belongs to
 }
 
 const state = {
@@ -73,6 +76,18 @@ function closeUsd(s: BarsState): number | null {
   return c === null ? null : Number(c) / 1e6;
 }
 
+// Qty of the symbol worth `valueUnits` quote units at its latest close,
+// rounded up. Used to size an exit sale so it is never below the replay's
+// $100 minimum notional.
+function qtyForValue(s: BarsState, valueUnits: bigint): bigint {
+  const sym = s.symbols.get(SYMBOL);
+  const price = s.close(SYMBOL);
+  if (sym === undefined || price === null || price === 0n) return 0n;
+  const num = valueUnits * 10n ** BigInt(sym.qty_scale + sym.price_scale);
+  const den = price * 10n ** BigInt(s.hello.capital.quote_scale);
+  return (num + den - 1n) / den;
+}
+
 await runBars({
   onBatch(s: BarsState, batch: Batch): OrderInput[] {
     // --- fold in the fills of the orders decided on the previous batch ------
@@ -80,17 +95,23 @@ await runBars({
       const p = state.pending.get(f.client_id);
       if (!p) continue;
       state.pending.delete(f.client_id);
-      if (f.status !== 'filled') continue;
+      if (f.status !== 'filled') {
+        // A rejected DCA buy must not jam the ladder: clear it so the next
+        // bar can retry. A rejected sleeve order simply never opens a slot.
+        if (p.kind === 'dca' && state.dcaPending === f.client_id) state.dcaPending = null;
+        continue;
+      }
       if (f.side === 'buy' && p.kind === 'dca') {
         state.dcaFilled += 1;
         if (state.dcaPending === f.client_id) state.dcaPending = null;
       } else if (f.side === 'buy' && p.kind === 'sleeve') {
         state.slots.push({ qty: BigInt(f.qty), entry: Number(f.price) / 1e6, age: 0 });
-      } else if (f.side === 'sell') {
-        // a sleeve sell always empties exactly one slot (whole-slot exits)
-        const i = state.slots.findIndex((sl) => sl.qty === BigInt(f.qty));
+      } else if (f.side === 'sell' && p.slot) {
+        // The sell belongs to this slot; remove it by identity, not by qty,
+        // because an exit may sell a little more than the slot holds (see the
+        // exit branch below).
+        const i = state.slots.indexOf(p.slot);
         if (i >= 0) state.slots.splice(i, 1);
-        else if (state.slots.length > 0) state.slots.shift();
       }
     }
 
@@ -130,14 +151,29 @@ await runBars({
       }
     }
 
-    // --- 2. sleeve exits: whole slots only ----------------------------------
+    // --- 2. sleeve exits: always sellable -----------------------------------
+    // A $100 slot that fell to its -30 bps stop is worth $99.70, below the
+    // replay's $100 minimum sale notional, so a bare slot-sized sell would be
+    // rejected every bar and the slot would jam the sleeve forever. An exit
+    // therefore sells the whole slot, or $101 worth of the position when the
+    // slot alone is worth less than that (the extra few cents come out of the
+    // core, which is fungible units of the same asset). The sale is always
+    // worth at least $100 at the latest close, so it always fills.
     for (const sl of state.slots) {
       const gainBps = ((close - sl.entry) / sl.entry) * 10000;
       if (sl.age >= HOLD_BARS || gainBps >= TAKE_BPS || gainBps <= STOP_BPS) {
+        let sellQty = sl.qty;
+        const slotValue = s.value(SYMBOL, sl.qty);
+        if (slotValue < 101_000_000n) {
+          sellQty = qtyForValue(s, 101_000_000n);
+          const held = s.positions.get(SYMBOL)?.qty ?? 0n;
+          if (sellQty > held) sellQty = held; // emptying the position is allowed
+        }
+        if (sellQty <= 0n) continue;
         const id = nextId('x');
-        state.pending.set(id, { kind: 'sleeve' });
+        state.pending.set(id, { kind: 'sleeve', slot: sl });
         state.lastOrderBar = state.tradable;
-        orders.push({ side: 'sell', symbol: SYMBOL, qty: sl.qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+        orders.push({ side: 'sell', symbol: SYMBOL, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
         return orders;
       }
     }
