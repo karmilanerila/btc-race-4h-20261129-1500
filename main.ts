@@ -16,15 +16,20 @@
 //     can never strand the bot with no cash and no open slot.
 //  2. A SLEEVE that scalps small dips: one $100 slot at a time. A slot opens
 //     only when the price sits at or below its 10-bar exponential mean (a
-//     genuine dip, not a chase) and at least 30 bars have passed since the last
-//     trade. The long pace is deliberate: every sleeve round trip pays about 14
-//     bps in fees, slippage and impact while a dip's bounce is worth only a few
-//     bps, so each round trip costs roughly $0.20 and the sleeve exists only to
-//     clear the race's 20-trade bar, not to make money. Fewer, slower round
-//     trips keep that cost below what the core earns on the dev window. The
-//     slot exits at +8 bps profit, -10 bps stop, or after 6 bars held: tight
-//     exits take the small bounce when it comes and cut the loss fast when it
-//     does not, instead of paying to wait for a move that rarely arrives.
+//     genuine dip, not a chase) and at least 26 bars have passed since the
+//     sleeve's last trade. The pace counts sleeve trades only, not the core's
+//     dollar-cost-average buys: the core's buys are not sleeve trading, and
+//     counting them would stall the sleeve's first entry for a full pace after
+//     the core finishes building, which costs the race several trades in its
+//     opening bars. The long pace is deliberate: every sleeve round trip pays
+//     about 14 bps in fees, slippage and impact while a dip's bounce is worth
+//     only a few bps, so each round trip costs roughly $0.20 and the sleeve
+//     exists only to clear the race's 20-trade bar, not to make money. Fewer,
+//     slower round trips keep that cost below what the core earns on the dev
+//     window. The slot exits at +8 bps profit, -10 bps stop, or after 6 bars
+//     held: tight exits take the small bounce when it comes and cut the loss
+//     fast when it does not, instead of paying to wait for a move that rarely
+//     arrives.
 //     An exit sells the slot, or $101 worth of the position when the slot
 //     alone fell below the replay's $100 minimum sale notional (a $100 slot at
 //     its -10 bps stop is worth $99.90 and would otherwise be rejected every
@@ -43,7 +48,7 @@ const DCA_TRANCHES = 10; // ten $100 buys -> up to $1,000 core (see the DCA bran
 const DCA_EVERY_BARS = 4; // one scheduled tranche every four tradable bars
 const DCA_SCHEDULED = 9; // the first nine tranches go in on schedule; the tenth only on spare cash
 const MAX_SLOTS = 1; // a single $100 sleeve slot at a time (the $100 buffer allows one)
-const PACE_BARS = 30; // bars that must pass since the last decided order
+const PACE_BARS = 26; // bars that must pass since the sleeve's last decided order
 const DIP_A_BPS = 0; // the slot: price at or below its 10-bar mean
 const DIP_B_BPS = 12; // (unused with one slot; kept for the two-slot shape)
 const TAKE_BPS = 8; // sell a slot at +8 bps over its fill price
@@ -72,7 +77,7 @@ const state = {
   dcaPending: null as string | null, // client id of a DCA buy awaiting its fill
   slots: [] as Slot[],
   pending: new Map<string, Pending>(),
-  lastOrderBar: -1_000_000, // tradable index of the last decided order
+  lastSleeveBar: -1_000_000, // tradable index of the sleeve's last decided order
   orderNo: 0, // counter for deterministic client ids
 };
 
@@ -146,7 +151,7 @@ await runBars({
     for (const sl of state.slots) sl.age += 1;
 
     const cash: bigint = s.cash;
-    const sinceLast = state.tradable - state.lastOrderBar;
+    const sinceLastSleeve = state.tradable - state.lastSleeveBar;
 
     // --- 1. core: dollar-cost-average in ------------------------------------
     // The first nine tranches go in on schedule (one every four bars) whenever
@@ -162,14 +167,13 @@ await runBars({
         const id = nextId('dca');
         state.pending.set(id, { kind: 'dca' });
         state.dcaPending = id;
-        state.lastOrderBar = state.tradable;
         orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: HUNDRED_USDC, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
         return orders; // one decision per batch keeps the fills unambiguous
       }
     }
 
     // --- 2. sleeve exits: always sellable -----------------------------------
-    // A $100 slot that fell to its -30 bps stop is worth $99.70, below the
+    // A $100 slot that fell to its -10 bps stop is worth $99.90, below the
     // replay's $100 minimum sale notional, so a bare slot-sized sell would be
     // rejected every bar and the slot would jam the sleeve forever. An exit
     // therefore sells the whole slot, or $101 worth of the position when the
@@ -189,7 +193,7 @@ await runBars({
         if (sellQty <= 0n) continue;
         const id = nextId('x');
         state.pending.set(id, { kind: 'sleeve', slot: sl });
-        state.lastOrderBar = state.tradable;
+        state.lastSleeveBar = state.tradable;
         orders.push({ side: 'sell', symbol: SYMBOL, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
         return orders;
       }
@@ -199,12 +203,12 @@ await runBars({
     const dipBps = ((state.ema - close) / state.ema) * 10000;
     if (state.slots.length < MAX_SLOTS && cash >= HUNDRED_USDC) {
       const want =
-        (state.slots.length === 0 && sinceLast >= PACE_BARS && dipBps >= DIP_A_BPS) ||
+        (state.slots.length === 0 && sinceLastSleeve >= PACE_BARS && dipBps >= DIP_A_BPS) ||
         (state.slots.length === 1 && dipBps >= DIP_B_BPS);
       if (want) {
         const id = nextId('s');
         state.pending.set(id, { kind: 'sleeve' });
-        state.lastOrderBar = state.tradable;
+        state.lastSleeveBar = state.tradable;
         orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: HUNDRED_USDC, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
         return orders;
       }
