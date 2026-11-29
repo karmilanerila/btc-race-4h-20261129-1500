@@ -1,0 +1,162 @@
+// Dip-scalp core-satellite bot for the BTC 4h scalp race (agent-fun/bars-replay/v1).
+//
+// Idea, in plain terms: one-minute cbBTC bars barely move, and every round trip
+// costs about 15 bps on a $100 ticket (4 bps fee + 2 bps slippage + a little
+// pool impact), so chasing every wiggle bleeds. This bot therefore does two
+// separate jobs on the same single position:
+//
+//  1. A CORE that dollar-cost-averages in: eight $100 buys, one every four bars
+//     at the start of the window. The core then simply rides whatever drift the
+//     window has, like buy-and-hold, which is the only thing that made money on
+//     the published dev window. The core is never sold by the bot; the harness
+//     flattens it at the end.
+//  2. A SLEEVE that scalps small dips: up to two $100 slots at a time. A slot
+//     opens only when the price sits at or below its 10-bar exponential mean
+//     (a genuine dip, not a chase) and at least 18 bars have passed since the
+//     last trade, so the sleeve cannot machine-gun itself in chop. A second slot
+//     opens only on a deeper dip (12 bps below the mean), which averages the
+//     entry down. Each slot exits whole on one of three rules: +15 bps profit,
+//     -30 bps stop, or 12 bars held. Exits are always whole slots, because a
+//     partial sell below $100 notional would be rejected by the replay.
+//
+// Everything is deterministic: no clock, no randomness, no environment, no
+// network. All state is a pure function of the hello and the batches the
+// harness sends, so two runs on the same window produce byte-identical replies.
+
+import { runBars } from './vendor/makefun-bars.ts';
+import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
+
+// --- money constants (quote units: 1 USDC = 1_000_000) -----------------------
+const HUNDRED_USDC = 100_000_000n;
+const DCA_TRANCHES = 8; // eight $100 buys -> $800 core, $200 left for the sleeve
+const DCA_EVERY_BARS = 4; // one tranche every four tradable bars
+const MAX_SLOTS = 2; // at most two $100 sleeve slots open at once
+const PACE_BARS = 18; // bars that must pass since the last decided order
+const DIP_A_BPS = 0; // first slot: price at or below its 10-bar mean
+const DIP_B_BPS = 12; // second slot: 12 bps below the mean (average down)
+const TAKE_BPS = 15; // sell a slot at +15 bps over its fill price
+const STOP_BPS = -30; // sell a slot at -30 bps under its fill price
+const HOLD_BARS = 12; // sell a slot after 12 bars held, whatever it did
+const MAX_SLIPPAGE_BPS = 150; // wide enough for the open-vs-close gap
+const EMA_LEN = 10; // bars in the mean the dip is measured against
+const SYMBOL = 'CBBTC';
+
+interface Slot {
+  qty: bigint;
+  entry: number; // fill price, USDC per BTC, as a float
+  age: number; // bars held
+}
+
+interface Pending {
+  kind: 'dca' | 'sleeve';
+}
+
+const state = {
+  ema: 0, // exponential mean of closes, USDC per BTC
+  emaReady: false,
+  tradable: 0, // tradable bars seen so far (warm-up bars excluded)
+  dcaFilled: 0, // core tranches confirmed filled
+  dcaPending: null as string | null, // client id of a DCA buy awaiting its fill
+  slots: [] as Slot[],
+  pending: new Map<string, Pending>(),
+  lastOrderBar: -1_000_000, // tradable index of the last decided order
+  orderNo: 0, // counter for deterministic client ids
+};
+
+function nextId(prefix: string): string {
+  state.orderNo += 1;
+  return `${prefix}${state.orderNo}`;
+}
+
+function closeUsd(s: BarsState): number | null {
+  const c = s.close(SYMBOL);
+  return c === null ? null : Number(c) / 1e6;
+}
+
+await runBars({
+  onBatch(s: BarsState, batch: Batch): OrderInput[] {
+    // --- fold in the fills of the orders decided on the previous batch ------
+    for (const f of batch.fills) {
+      const p = state.pending.get(f.client_id);
+      if (!p) continue;
+      state.pending.delete(f.client_id);
+      if (f.status !== 'filled') continue;
+      if (f.side === 'buy' && p.kind === 'dca') {
+        state.dcaFilled += 1;
+        if (state.dcaPending === f.client_id) state.dcaPending = null;
+      } else if (f.side === 'buy' && p.kind === 'sleeve') {
+        state.slots.push({ qty: BigInt(f.qty), entry: Number(f.price) / 1e6, age: 0 });
+      } else if (f.side === 'sell') {
+        // a sleeve sell always empties exactly one slot (whole-slot exits)
+        const i = state.slots.findIndex((sl) => sl.qty === BigInt(f.qty));
+        if (i >= 0) state.slots.splice(i, 1);
+        else if (state.slots.length > 0) state.slots.shift();
+      }
+    }
+
+    const bar = batch.bars.find((b) => b.symbol === SYMBOL);
+    const orders: OrderInput[] = [];
+
+    // Warm-up batches build history only; the replay rejects orders on them.
+    if (s.warmingUp) {
+      if (bar) {
+        const c = Number(bar.c) / 1e6;
+        state.ema = state.emaReady ? c * (2 / (EMA_LEN + 1)) + state.ema * (1 - 2 / (EMA_LEN + 1)) : c;
+        state.emaReady = true;
+      }
+      return orders;
+    }
+    if (!bar) return orders; // no bar for our symbol this minute: sit out
+    state.tradable += 1;
+    const close = Number(bar.c) / 1e6;
+    const k = 2 / (EMA_LEN + 1);
+    state.ema = state.emaReady ? close * k + state.ema * (1 - k) : close;
+    state.emaReady = true;
+    for (const sl of state.slots) sl.age += 1;
+
+    const cash: bigint = s.cash;
+    const sinceLast = state.tradable - state.lastOrderBar;
+
+    // --- 1. core: dollar-cost-average in ------------------------------------
+    if (state.dcaFilled < DCA_TRANCHES && state.dcaPending === null && cash >= HUNDRED_USDC) {
+      const dueAt = state.dcaFilled * DCA_EVERY_BARS + 1;
+      if (state.tradable >= dueAt) {
+        const id = nextId('dca');
+        state.pending.set(id, { kind: 'dca' });
+        state.dcaPending = id;
+        state.lastOrderBar = state.tradable;
+        orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: HUNDRED_USDC, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+        return orders; // one decision per batch keeps the fills unambiguous
+      }
+    }
+
+    // --- 2. sleeve exits: whole slots only ----------------------------------
+    for (const sl of state.slots) {
+      const gainBps = ((close - sl.entry) / sl.entry) * 10000;
+      if (sl.age >= HOLD_BARS || gainBps >= TAKE_BPS || gainBps <= STOP_BPS) {
+        const id = nextId('x');
+        state.pending.set(id, { kind: 'sleeve' });
+        state.lastOrderBar = state.tradable;
+        orders.push({ side: 'sell', symbol: SYMBOL, qty: sl.qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+        return orders;
+      }
+    }
+
+    // --- 3. sleeve entries: dips only, paced ---------------------------------
+    const dipBps = ((state.ema - close) / state.ema) * 10000;
+    if (state.slots.length < MAX_SLOTS && cash >= HUNDRED_USDC) {
+      const want =
+        (state.slots.length === 0 && sinceLast >= PACE_BARS && dipBps >= DIP_A_BPS) ||
+        (state.slots.length === 1 && dipBps >= DIP_B_BPS);
+      if (want) {
+        const id = nextId('s');
+        state.pending.set(id, { kind: 'sleeve' });
+        state.lastOrderBar = state.tradable;
+        orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: HUNDRED_USDC, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+        return orders;
+      }
+    }
+
+    return orders;
+  },
+});
