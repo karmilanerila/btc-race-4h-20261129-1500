@@ -16,7 +16,7 @@
 //     can never strand the bot with no cash and no open slot.
 //  2. A SLEEVE that scalps small dips: one $100 slot at a time. A slot opens
 //     only when the price sits at or below its 10-bar exponential mean (a
-//     genuine dip, not a chase) and at least 26 bars have passed since the
+//     genuine dip, not a chase) and at least 28 bars have passed since the
 //     sleeve's last trade. The pace counts sleeve trades only, not the core's
 //     dollar-cost-average buys: the core's buys are not sleeve trading, and
 //     counting them would stall the sleeve's first entry for a full pace after
@@ -48,7 +48,7 @@ const DCA_TRANCHES = 10; // ten $100 buys -> up to $1,000 core (see the DCA bran
 const DCA_EVERY_BARS = 4; // one scheduled tranche every four tradable bars
 const DCA_SCHEDULED = 9; // the first nine tranches go in on schedule; the tenth only on spare cash
 const MAX_SLOTS = 1; // a single $100 sleeve slot at a time (the $100 buffer allows one)
-const PACE_BARS = 26; // bars that must pass since the sleeve's last decided order
+const PACE_BARS = 28; // bars that must pass since the sleeve's last decided order
 const DIP_A_BPS = 0; // the slot: price at or below its 10-bar mean
 const DIP_B_BPS = 12; // (unused with one slot; kept for the two-slot shape)
 const TAKE_BPS = 8; // sell a slot at +8 bps over its fill price
