@@ -5,16 +5,18 @@
 // pool impact), so chasing every wiggle bleeds. This bot therefore does two
 // separate jobs on the same single position:
 //
-//  1. A CORE that dollar-cost-averages in: nine $100 buys, one every four bars
-//     at the start of the window. The core then simply rides whatever drift the
-//     window has, like buy-and-hold, which is the only thing that made money on
-//     the published dev window. The core is never sold by the bot; the harness
-//     flattens it at the end. Nine tranches leave exactly $100 of cash, which is
-//     the sleeve's working capital, so the sleeve runs a single $100 slot at a
-//     time and can never strand the bot with no cash and no open slot.
+//  1. A CORE that dollar-cost-averages in: nine $100 buys on schedule, one
+//     every four bars at the start of the window, plus a tenth $100 tranche
+//     whenever the sleeve has left at least $200 of spare cash, so the core
+//     can reach the full $1,000 without ever starving the sleeve's $100
+//     working capital. The core then simply rides whatever drift the window
+//     has, like buy-and-hold, which is the only thing that made money on the
+//     published dev window. The core is never sold by the bot; the harness
+//     flattens it at the end. The sleeve runs a single $100 slot at a time and
+//     can never strand the bot with no cash and no open slot.
 //  2. A SLEEVE that scalps small dips: one $100 slot at a time. A slot opens
 //     only when the price sits at or below its 10-bar exponential mean (a
-//     genuine dip, not a chase) and at least 28 bars have passed since the last
+//     genuine dip, not a chase) and at least 30 bars have passed since the last
 //     trade. The long pace is deliberate: every sleeve round trip pays about 14
 //     bps in fees, slippage and impact while a dip's bounce is worth only a few
 //     bps, so each round trip costs roughly $0.20 and the sleeve exists only to
@@ -37,10 +39,11 @@ import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
 // --- money constants (quote units: 1 USDC = 1_000_000) -----------------------
 const HUNDRED_USDC = 100_000_000n;
-const DCA_TRANCHES = 9; // nine $100 buys -> $900 core, $100 left for the sleeve
-const DCA_EVERY_BARS = 4; // one tranche every four tradable bars
+const DCA_TRANCHES = 10; // ten $100 buys -> up to $1,000 core (see the DCA branch)
+const DCA_EVERY_BARS = 4; // one scheduled tranche every four tradable bars
+const DCA_SCHEDULED = 9; // the first nine tranches go in on schedule; the tenth only on spare cash
 const MAX_SLOTS = 1; // a single $100 sleeve slot at a time (the $100 buffer allows one)
-const PACE_BARS = 28; // bars that must pass since the last decided order
+const PACE_BARS = 30; // bars that must pass since the last decided order
 const DIP_A_BPS = 0; // the slot: price at or below its 10-bar mean
 const DIP_B_BPS = 12; // (unused with one slot; kept for the two-slot shape)
 const TAKE_BPS = 8; // sell a slot at +8 bps over its fill price
@@ -146,9 +149,16 @@ await runBars({
     const sinceLast = state.tradable - state.lastOrderBar;
 
     // --- 1. core: dollar-cost-average in ------------------------------------
+    // The first nine tranches go in on schedule (one every four bars) whenever
+    // $100 of cash is there. The tenth tranche is opportunistic: it only goes
+    // in when at least $200 of cash is spare, so the sleeve always keeps its
+    // $100 working capital and the bot can never be stranded with no cash and
+    // no open slot.
     if (state.dcaFilled < DCA_TRANCHES && state.dcaPending === null && cash >= HUNDRED_USDC) {
+      const scheduled = state.dcaFilled < DCA_SCHEDULED;
       const dueAt = state.dcaFilled * DCA_EVERY_BARS + 1;
-      if (state.tradable >= dueAt) {
+      const due = scheduled ? state.tradable >= dueAt : cash >= 2n * HUNDRED_USDC;
+      if (due) {
         const id = nextId('dca');
         state.pending.set(id, { kind: 'dca' });
         state.dcaPending = id;
