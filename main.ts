@@ -5,24 +5,24 @@
 // pool impact), so chasing every wiggle bleeds. This bot therefore does two
 // separate jobs on the same single position:
 //
-//  1. A CORE that dollar-cost-averages in: eight $100 buys, one every four bars
+//  1. A CORE that dollar-cost-averages in: nine $100 buys, one every four bars
 //     at the start of the window. The core then simply rides whatever drift the
 //     window has, like buy-and-hold, which is the only thing that made money on
 //     the published dev window. The core is never sold by the bot; the harness
-//     flattens it at the end.
-//  2. A SLEEVE that scalps small dips: up to two $100 slots at a time. A slot
-//     opens only when the price sits at or below its 10-bar exponential mean
-//     (a genuine dip, not a chase) and at least 18 bars have passed since the
-//     last trade, so the sleeve cannot machine-gun itself in chop. A second slot
-//     opens only on a deeper dip (12 bps below the mean), which averages the
-//     entry down. Each slot exits at +8 bps profit, -10 bps stop, or after 6
-//     bars held: the tight exits are deliberate. Measured on the dev window, a
-//     dip entry's price barely moves over the next bars (mean gross gain about
-//     +1 bp with these exits, about -1.4 bps with wide +15/-30 exits), while a
-//     round trip always pays about 14 bps in fees, slippage and impact, so a
-//     slot that is allowed to run wide mostly just pays to wait. Tight exits
-//     take the small bounce when it comes and cut the loss fast when it does
-//     not, which makes each round trip cost only a few cents instead of ~$0.20.
+//     flattens it at the end. Nine tranches leave exactly $100 of cash, which is
+//     the sleeve's working capital, so the sleeve runs a single $100 slot at a
+//     time and can never strand the bot with no cash and no open slot.
+//  2. A SLEEVE that scalps small dips: one $100 slot at a time. A slot opens
+//     only when the price sits at or below its 10-bar exponential mean (a
+//     genuine dip, not a chase) and at least 28 bars have passed since the last
+//     trade. The long pace is deliberate: every sleeve round trip pays about 14
+//     bps in fees, slippage and impact while a dip's bounce is worth only a few
+//     bps, so each round trip costs roughly $0.20 and the sleeve exists only to
+//     clear the race's 20-trade bar, not to make money. Fewer, slower round
+//     trips keep that cost below what the core earns on the dev window. The
+//     slot exits at +8 bps profit, -10 bps stop, or after 6 bars held: tight
+//     exits take the small bounce when it comes and cut the loss fast when it
+//     does not, instead of paying to wait for a move that rarely arrives.
 //     An exit sells the slot, or $101 worth of the position when the slot
 //     alone fell below the replay's $100 minimum sale notional (a $100 slot at
 //     its -10 bps stop is worth $99.90 and would otherwise be rejected every
@@ -37,12 +37,12 @@ import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
 // --- money constants (quote units: 1 USDC = 1_000_000) -----------------------
 const HUNDRED_USDC = 100_000_000n;
-const DCA_TRANCHES = 8; // eight $100 buys -> $800 core, $200 left for the sleeve
+const DCA_TRANCHES = 9; // nine $100 buys -> $900 core, $100 left for the sleeve
 const DCA_EVERY_BARS = 4; // one tranche every four tradable bars
-const MAX_SLOTS = 2; // at most two $100 sleeve slots open at once
-const PACE_BARS = 18; // bars that must pass since the last decided order
-const DIP_A_BPS = 0; // first slot: price at or below its 10-bar mean
-const DIP_B_BPS = 12; // second slot: 12 bps below the mean (average down)
+const MAX_SLOTS = 1; // a single $100 sleeve slot at a time (the $100 buffer allows one)
+const PACE_BARS = 28; // bars that must pass since the last decided order
+const DIP_A_BPS = 0; // the slot: price at or below its 10-bar mean
+const DIP_B_BPS = 12; // (unused with one slot; kept for the two-slot shape)
 const TAKE_BPS = 8; // sell a slot at +8 bps over its fill price
 const STOP_BPS = -10; // sell a slot at -10 bps under its fill price
 const HOLD_BARS = 6; // sell a slot after 6 bars held, whatever it did
